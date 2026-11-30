@@ -122,26 +122,18 @@ object ProxyTester {
 
         activeSocket.use { sock ->
             val req = buildString {
-                append("GET ").append(path).append(" HTTP/1.0
-")
-                append("Host: ").append(targetHost).append("
-")
-                append("User-Agent: ProximusGate/1.0
-")
-                append("Accept: application/json
-")
-                append("Connection: close
-
-")
+                append("GET ").append(path).append(" HTTP/1.0\r\n")
+                append("Host: ").append(targetHost).append("\r\n")
+                append("User-Agent: ProximusGate/1.0\r\n")
+                append("Accept: application/json\r\n")
+                append("Connection: close\r\n\r\n")
             }
             sock.getOutputStream().write(req.toByteArray(StandardCharsets.UTF_8))
             sock.getOutputStream().flush()
 
             val fullBytes = readAllBytes(sock.getInputStream())
             val fullText = String(fullBytes, StandardCharsets.UTF_8)
-            val sepIdx = fullText.indexOf("
-
-")
+            val sepIdx = fullText.indexOf("\r\n\r\n")
             if (sepIdx < 0) throw IllegalStateException("Пустой ответ от сервера")
             val headers = fullText.substring(0, sepIdx)
             val firstLine = headers.lineSequence().firstOrNull() ?: ""
@@ -255,18 +247,14 @@ object ProxyTester {
     ) {
         val out = socket.getOutputStream()
         val req = buildString {
-            append("CONNECT ").append(targetHost).append(":").append(targetPort).append(" HTTP/1.1
-")
-            append("Host: ").append(targetHost).append(":").append(targetPort).append("
-")
+            append("CONNECT ").append(targetHost).append(":").append(targetPort).append(" HTTP/1.1\r\n")
+            append("Host: ").append(targetHost).append(":").append(targetPort).append("\r\n")
             if (profile.username.isNotBlank()) {
                 val cred = "${profile.username}:${profile.password}"
                 val encoded = Base64.encodeToString(cred.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
-                append("Proxy-Authorization: Basic ").append(encoded).append("
-")
+                append("Proxy-Authorization: Basic ").append(encoded).append("\r\n")
             }
-            append("
-")
+            append("\r\n")
         }
         out.write(req.toByteArray(StandardCharsets.UTF_8))
         out.flush()
@@ -279,12 +267,10 @@ object ProxyTester {
             if (b == -1) throw IllegalStateException("Прокси закрыл соединение")
             headerBuf.write(b)
             state = when (state) {
-                0 -> if (b == ''.code) 1 else 0
-                1 -> if (b == '
-'.code) 2 else if (b == ''.code) 1 else 0
-                2 -> if (b == ''.code) 3 else 0
-                3 -> if (b == '
-'.code) 4 else 0
+                0 -> if (b == '\r'.code) 1 else 0
+                1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
+                2 -> if (b == '\r'.code) 3 else 0
+                3 -> if (b == '\n'.code) 4 else 0
                 else -> 0
             }
             if (state == 4 || headerBuf.size() > 16384) break
