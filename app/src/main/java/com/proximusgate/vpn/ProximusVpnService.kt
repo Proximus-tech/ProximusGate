@@ -13,7 +13,6 @@ import androidx.core.app.NotificationCompat
 import com.proximusgate.ProximusApp
 import com.proximusgate.R
 import com.proximusgate.data.ProxyProfile
-import com.proximusgate.data.ProxyProtocol
 import com.proximusgate.data.ProxyRepository
 import com.proximusgate.data.SplitTunnelMode
 import com.proximusgate.net.ProxyTester
@@ -33,6 +32,7 @@ class ProximusVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var tunEngine: TunEngine? = null
     private var watchdogJob: Job? = null
     private var geoIpJob: Job? = null
     private var currentProxy: ProxyProfile? = null
@@ -54,7 +54,8 @@ class ProximusVpnService : VpnService() {
                     ?: repository.getProxyById(repository.getSelectedProxyId())
                     ?: repository.getProxies().firstOrNull()
                 if (profile != null) {
-                    connectToProxy(profile)
+                    startForegroundCompat(buildNotification("Подключение к ${profile.displayName()}…"))
+                    serviceScope.launch { connectToProxy(profile) }
                 } else {
                     stopVpnTunnel()
                 }
@@ -69,7 +70,8 @@ class ProximusVpnService : VpnService() {
                     ?: repository.getProxyById(repository.getSelectedProxyId())
                     ?: repository.getProxies().firstOrNull()
                 if (profile != null && prepare(this) == null) {
-                    connectToProxy(profile)
+                    startForegroundCompat(buildNotification("Автоподключение к ${profile.displayName()}…"))
+                    serviceScope.launch { connectToProxy(profile) }
                 } else {
                     stopSelf()
                     return START_NOT_STICKY
@@ -80,110 +82,102 @@ class ProximusVpnService : VpnService() {
     }
 
     private fun connectToProxy(profile: ProxyProfile) {
-        startForegroundCompat(buildNotification("Подключение к ${profile.displayName()}…"))
-
-        VpnStateManager.update {
-            it.copy(
-                status = VpnStatus.CONNECTING,
-                activeProxy = profile,
-                detectedCountry = profile.countryName,
-                detectedCountryCode = profile.countryCode,
-                detectedIp = profile.exitIp,
-                statusMessage = "Запуск туннеля…"
-            )
-        }
-
-        tearDownTunnelOnly()
-
-        val settings = repository.getSettings()
-        val builder = Builder()
-            .setSession("ProximusGate: ${profile.displayName()}")
-            .setMtu(TUN_MTU)
-            .addAddress("10.233.233.1", 30)
-            .addDnsServer("1.1.1.1")
-            .addDnsServer("8.8.8.8")
-            .setMetered(false)
-
-        if (settings.lanBypass) {
-            RouteUtils.PUBLIC_IPV4_ROUTES.forEach { (addr, prefix) ->
-                builder.addRoute(addr, prefix)
+        try {
+            VpnStateManager.update {
+                it.copy(
+                    status = VpnStatus.CONNECTING,
+                    activeProxy = profile,
+                    detectedCountry = profile.countryName,
+                    detectedCountryCode = profile.countryCode,
+                    detectedIp = profile.exitIp,
+                    statusMessage = "Запуск туннеля…"
+                )
             }
-        } else {
-            builder.addRoute("0.0.0.0", 0)
-        }
 
-        applySplitTunneling(builder, settings.splitTunnelMode, settings.splitTunnelPackages)
+            tearDownTunnelOnly()
 
-        val pfd = try {
-            builder.establish()
-        } catch (_: Exception) {
-            null
-        }
+            val settings = repository.getSettings()
+            val builder = Builder()
+                .setSession("ProximusGate: ${profile.displayName()}")
+                .setMtu(TUN_MTU)
+                .addAddress("10.233.233.1", 30)
+                .addDnsServer("1.1.1.1")
+                .addDnsServer("8.8.8.8")
+                .setMetered(false)
 
-        if (pfd == null) {
+            if (settings.lanBypass) {
+                RouteUtils.PUBLIC_IPV4_ROUTES.forEach { (addr, prefix) ->
+                    builder.addRoute(addr, prefix)
+                }
+            } else {
+                builder.addRoute("0.0.0.0", 0)
+            }
+
+            applySplitTunneling(builder, settings.splitTunnelMode, settings.splitTunnelPackages)
+
+            val pfd = try {
+                builder.establish()
+            } catch (e: Exception) {
+                VpnStateManager.update {
+                    it.copy(
+                        status = VpnStatus.DISCONNECTED,
+                        statusMessage = "Ошибка VPN-интерфейса: ${e.message}"
+                    )
+                }
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
+            }
+
+            if (pfd == null) {
+                VpnStateManager.update {
+                    it.copy(
+                        status = VpnStatus.DISCONNECTED,
+                        statusMessage = "Не выдано системное разрешение VPN"
+                    )
+                }
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
+            }
+
+            vpnInterface = pfd
+            currentProxy = profile
+
+            val engine = TunEngine(pfd, profile)
+            engine.start()
+            tunEngine = engine
+
+            repository.setSelectedProxyId(profile.id)
+            repository.setLastConnectedProxyId(profile.id)
+
+            val flag = profile.flagEmoji()
+            val cText = if (profile.countryName.isNotBlank()) "$flag ${profile.countryName}" else profile.displayName()
+            VpnStateManager.update {
+                it.copy(
+                    status = VpnStatus.CONNECTED,
+                    activeProxy = profile,
+                    detectedCountry = profile.countryName,
+                    detectedCountryCode = profile.countryCode,
+                    detectedIp = profile.exitIp,
+                    statusMessage = "Подключено • ${profile.protocol.label}"
+                )
+            }
+            updateNotification("Подключено: $cText (${profile.host}:${profile.port})")
+
+            startGeoIpDetection(profile)
+
+            if (settings.autoFailover) {
+                startFailoverWatchdog()
+            }
+        } catch (t: Throwable) {
             VpnStateManager.update {
                 it.copy(
                     status = VpnStatus.DISCONNECTED,
-                    statusMessage = "Не удалось создать VPN-интерфейс (нет разрешения)"
-                )
-            }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
-
-        vpnInterface = pfd
-        currentProxy = profile
-
-        val nativeFd = try {
-            ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
-        } catch (e: Exception) {
-            VpnStateManager.update {
-                it.copy(status = VpnStatus.DISCONNECTED, statusMessage = "Ошибка TUN FD: ${e.message}")
-            }
-            stopVpnTunnel()
-            return
-        }
-
-        val useDoh = profile.protocol == ProxyProtocol.HTTP || settings.socks5UseDohDns
-        val rc = try {
-            Tun2SocksBridge.start(nativeFd, TUN_MTU, profile.toUpstreamUri(), useDoh)
-        } catch (_: Throwable) {
-            -99
-        }
-
-        if (rc != 0) {
-            VpnStateManager.update {
-                it.copy(
-                    status = VpnStatus.DISCONNECTED,
-                    statusMessage = "Ошибка запуска движка (код $rc)"
+                    statusMessage = "Ошибка подключения: ${t.message ?: t.javaClass.simpleName}"
                 )
             }
             stopVpnTunnel()
-            return
-        }
-
-        repository.setSelectedProxyId(profile.id)
-        repository.setLastConnectedProxyId(profile.id)
-
-        val flag = profile.flagEmoji()
-        val cText = if (profile.countryName.isNotBlank()) "$flag ${profile.countryName}" else profile.displayName()
-        VpnStateManager.update {
-            it.copy(
-                status = VpnStatus.CONNECTED,
-                activeProxy = profile,
-                detectedCountry = profile.countryName,
-                detectedCountryCode = profile.countryCode,
-                detectedIp = profile.exitIp,
-                statusMessage = "Подключено • ${profile.protocol.label}"
-            )
-        }
-        updateNotification("Подключено: $cText (${profile.host}:${profile.port})")
-
-        startGeoIpDetection(profile)
-
-        if (settings.autoFailover) {
-            startFailoverWatchdog()
         }
     }
 
@@ -326,8 +320,9 @@ class ProximusVpnService : VpnService() {
         geoIpJob?.cancel()
         geoIpJob = null
         try {
-            Tun2SocksBridge.stop()
+            tunEngine?.stop()
         } catch (_: Throwable) {}
+        tunEngine = null
         try {
             vpnInterface?.close()
         } catch (_: Exception) {}
@@ -338,7 +333,9 @@ class ProximusVpnService : VpnService() {
         tearDownTunnelOnly()
         currentProxy = null
         VpnStateManager.reset()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {}
         stopSelf()
     }
 
@@ -354,20 +351,28 @@ class ProximusVpnService : VpnService() {
     }
 
     private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            try {
+                startForeground(NOTIFICATION_ID, notification)
+            } catch (_: Exception) {}
         }
     }
 
     private fun updateNotification(content: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(content))
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, buildNotification(content))
+        } catch (_: Exception) {}
     }
 
     private fun buildNotification(content: String): Notification {
