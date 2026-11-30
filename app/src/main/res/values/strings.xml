@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ProximusGate</string>
+    <string name="subtitle_app">Системный прокси-шлюз • Android TV &amp; Mobile</string>
+
+    <string name="btn_connect">Подключить</string>
+    <string name="btn_disconnect">Отключить</string>
+    <string name="btn_add_proxy">+ Добавить прокси</string>
+    <string name="btn_test_all">Проверить все</string>
+    <string name="btn_qr_import">QR с телефона</string>
+    <string name="btn_split_tunnel">Приложения</string>
+    <string name="btn_settings">Настройки</string>
+    <string name="btn_test">Тест</string>
+    <string name="btn_edit">Изм.</string>
+    <string name="btn_delete">Удал.</string>
+    <string name="btn_save">Сохранить</string>
+    <string name="btn_cancel">Отмена</string>
+    <string name="btn_close">Закрыть</string>
+
+    <string name="status_disconnected">Отключено</string>
+    <string name="status_connecting">Подключение…</string>
+    <string name="status_connected">Подключено</string>
+    <string name="status_reconnecting">Переподключение / поиск резерва…</string>
+    <string name="no_proxy_selected">Прокси не выбран — добавьте или выберите сервер ниже</string>
+
+    <string name="title_split_tunnel">Раздельное туннелирование</string>
+    <string name="title_add_proxy">Добавить прокси</string>
+    <string name="title_edit_proxy">Редактировать прокси</string>
+    <string name="title_settings">Настройки ProximusGate</string>
+    <string name="title_qr_import">Импорт прокси с телефона</string>
+</resources>
