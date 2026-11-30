@@ -6,7 +6,6 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.net.IpPrefix
 import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
@@ -27,7 +26,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.net.InetAddress
 
 class ProximusVpnService : VpnService() {
 
@@ -120,32 +118,20 @@ class ProximusVpnService : VpnService() {
                 .addDnsServer("8.8.8.8")
                 .setMetered(false)
 
-            val bypassList = if (settings.lanBypass) {
-                listOf("localhost", "127.0.0.1", "192.168.*", "10.*", "172.16.*", "*.local")
-            } else {
-                listOf("localhost", "127.0.0.1")
-            }
-            builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", localHttpPort, bypassList))
+            try {
+                val bypassList = if (settings.lanBypass) {
+                    listOf("localhost", "127.0.0.1", "192.168.*", "10.*", "172.16.*", "*.local")
+                } else {
+                    listOf("localhost", "127.0.0.1")
+                }
+                builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", localHttpPort, bypassList))
+            } catch (_: Exception) {}
 
             if (settings.lanBypass) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    builder.addRoute("0.0.0.0", 0)
-                    builder.addRoute("::", 0)
-                    try {
-                        builder.excludeRoute(IpPrefix(InetAddress.getByName("10.0.0.0"), 8))
-                        builder.excludeRoute(IpPrefix(InetAddress.getByName("172.16.0.0"), 12))
-                        builder.excludeRoute(IpPrefix(InetAddress.getByName("192.168.0.0"), 16))
-                        builder.excludeRoute(IpPrefix(InetAddress.getByName("169.254.0.0"), 16))
-                        builder.excludeRoute(IpPrefix(InetAddress.getByName("224.0.0.0"), 4))
-                        builder.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7))
-                        builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10))
-                    } catch (_: Exception) {}
-                } else {
-                    RouteUtils.PUBLIC_IPV4_ROUTES.forEach { (addr, prefix) ->
-                        builder.addRoute(addr, prefix)
-                    }
-                    builder.addRoute("2000::", 3)
+                RouteUtils.PUBLIC_IPV4_ROUTES.forEach { (addr, prefix) ->
+                    builder.addRoute(addr, prefix)
                 }
+                builder.addRoute("2000::", 3)
             } else {
                 builder.addRoute("0.0.0.0", 0)
                 builder.addRoute("::", 0)
@@ -156,28 +142,12 @@ class ProximusVpnService : VpnService() {
             val pfd = try {
                 builder.establish()
             } catch (e: Exception) {
-                VpnStateManager.update {
-                    it.copy(
-                        status = VpnStatus.DISCONNECTED,
-                        statusMessage = "Ошибка VPN-интерфейса: ${e.message}"
-                    )
-                }
-                tearDownTunnelOnly()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                failWithMessage("Ошибка VPN-интерфейса: ${e.message}")
                 return
             }
 
             if (pfd == null) {
-                VpnStateManager.update {
-                    it.copy(
-                        status = VpnStatus.DISCONNECTED,
-                        statusMessage = "Не выдано системное разрешение VPN"
-                    )
-                }
-                tearDownTunnelOnly()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                failWithMessage("Не выдано системное разрешение VPN")
                 return
             }
 
@@ -216,14 +186,23 @@ class ProximusVpnService : VpnService() {
                 startFailoverWatchdog()
             }
         } catch (t: Throwable) {
-            VpnStateManager.update {
-                it.copy(
-                    status = VpnStatus.DISCONNECTED,
-                    statusMessage = "Ошибка подключения: ${t.message ?: t.javaClass.simpleName}"
-                )
-            }
-            stopVpnTunnel()
+            failWithMessage("Ошибка подключения: ${t.message ?: t.javaClass.simpleName}")
         }
+    }
+
+    private fun failWithMessage(msg: String) {
+        tearDownTunnelOnly()
+        currentProxy = null
+        VpnStateManager.update {
+            it.copy(
+                status = VpnStatus.DISCONNECTED,
+                statusMessage = msg
+            )
+        }
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {}
+        stopSelf()
     }
 
     private fun applySplitTunneling(
