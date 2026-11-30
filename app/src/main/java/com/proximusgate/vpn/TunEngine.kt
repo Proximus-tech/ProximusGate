@@ -1,6 +1,8 @@
 package com.proximusgate.vpn
 
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.util.Base64
 import com.proximusgate.data.ProxyProfile
 import com.proximusgate.data.ProxyProtocol
@@ -19,6 +21,7 @@ import java.nio.charset.StandardCharsets
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,13 +29,11 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
-/**
- * Pure Kotlin/Java user-space IPv4 TCP/UDP/DNS TUN-to-SOCKS5/HTTP proxy engine.
- * Eliminates native Go/cgo signal crashes on Android 14/15 ARM64 devices.
- */
 class TunEngine(
     private val pfd: ParcelFileDescriptor,
-    private val profile: ProxyProfile
+    private val profile: ProxyProfile,
+    private val protectSocket: (Socket) -> Boolean,
+    private val protectDatagram: (DatagramSocket) -> Boolean
 ) {
     private val running = AtomicBoolean(false)
     private val writeLock = Any()
@@ -86,15 +87,26 @@ class TunEngine(
         while (running.get()) {
             val len = try {
                 input.read(buf)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                val cause = e.cause
+                if (cause is ErrnoException && (cause.errno == OsConstants.EAGAIN || cause.errno == OsConstants.EINTR)) {
+                    try { Thread.sleep(5) } catch (_: InterruptedException) { break }
+                    continue
+                }
+                if (!running.get()) break
                 break
             }
-            if (len <= 0) {
-                if (len < 0) break
+            if (len < 0) break
+            if (len == 0) {
+                try { Thread.sleep(2) } catch (_: InterruptedException) { break }
                 continue
             }
             if (len < 20) continue
             val version = (buf[0].toInt() ushr 4) and 0x0F
+            if (version == 6) {
+                handleIpv6Packet(buf, len)
+                continue
+            }
             if (version != 4) continue
             val ihl = (buf[0].toInt() and 0x0F) * 4
             if (ihl < 20 || len < ihl) continue
@@ -111,7 +123,39 @@ class TunEngine(
         }
     }
 
-    // ==================== TCP HANDLING ====================
+    private fun handleIpv6Packet(buf: ByteArray, len: Int) {
+        if (len < 60) return
+        val nextHeader = buf[6].toInt() and 0xFF
+        if (nextHeader != 6) return
+        val flags = buf[53].toInt() and 0xFF
+        val isSyn = (flags and 0x02) != 0
+        val isRst = (flags and 0x04) != 0
+        if (!isSyn || isRst) return
+
+        val srcAddr = buf.copyOfRange(8, 24)
+        val dstAddr = buf.copyOfRange(24, 40)
+        val srcPort = readU16(buf, 40)
+        val dstPort = readU16(buf, 42)
+        val seq = readU32(buf, 44)
+
+        val rst = ByteArray(60)
+        rst[0] = 0x60
+        writeU16(rst, 4, 20)
+        rst[6] = 6
+        rst[7] = 64
+        System.arraycopy(dstAddr, 0, rst, 8, 16)
+        System.arraycopy(srcAddr, 0, rst, 24, 16)
+
+        writeU16(rst, 40, dstPort)
+        writeU16(rst, 42, srcPort)
+        writeU32(rst, 44, 0L)
+        writeU32(rst, 48, (seq + 1L) and 0xFFFFFFFFL)
+        rst[52] = 0x50
+        rst[53] = 0x14
+        writeU16(rst, 54, 0)
+        writeU16(rst, 56, ipv6TcpChecksum(dstAddr, srcAddr, rst, 40, 20))
+        writePacket(rst)
+    }
 
     private fun handleTcpPacket(pkt: ByteArray, ihl: Int) {
         if (pkt.size < ihl + 20) return
@@ -142,7 +186,12 @@ class TunEngine(
         }
 
         if (isSyn && !isAck) {
-            tcpSessions.remove(key)?.closeQuietly(sendRst = false)
+            val existing = tcpSessions[key]
+            if (existing != null && existing.clientIsn == seq && !existing.isClosed()) {
+                existing.onDuplicateSyn()
+                return
+            }
+            existing?.closeQuietly(sendRst = false)
             val session = TcpSession(key, srcIp, srcPort, dstIp, dstPort, seq)
             tcpSessions[key] = session
             session.connectAsync()
@@ -168,19 +217,36 @@ class TunEngine(
         val clientPort: Int,
         val serverIp: Int,
         val serverPort: Int,
-        clientIsn: Long
+        val clientIsn: Long
     ) {
         private val lock = Any()
         private var clientNextSeq: Long = (clientIsn + 1L) and 0xFFFFFFFFL
         private var serverSeq: Long = (System.nanoTime() and 0x7FFFFFFFL)
+        private var serverIsn: Long = serverSeq
         private var serverAcked: Long = serverSeq
         private var established = false
-        private var closed = false
+        @Volatile private var closed = false
         private var clientFinReceived = false
         private var upstreamSocket: Socket? = null
         private val outOfOrder = TreeMap<Long, ByteArray>()
-        private val pendingClientData = ByteArrayOutputStream()
+        private val outboundQueue = LinkedBlockingQueue<ByteArray>()
         @Volatile var lastActivityMs: Long = System.currentTimeMillis()
+
+        fun isClosed(): Boolean = closed
+
+        fun onDuplicateSyn() {
+            synchronized(lock) {
+                if (established && !closed) {
+                    writePacket(
+                        buildTcpPacket(
+                            serverIp, serverPort, clientIp, clientPort,
+                            serverIsn, (clientIsn + 1L) and 0xFFFFFFFFL,
+                            0x12, byteArrayOf(0x02, 0x04, 0x05, 0x50), 65535
+                        )
+                    )
+                }
+            }
+        }
 
         fun connectAsync() {
             ioPool.execute {
@@ -199,28 +265,17 @@ class TunEngine(
                             srcPort = serverPort,
                             dstIp = clientIp,
                             dstPort = clientPort,
-                            seq = serverSeq,
+                            seq = serverIsn,
                             ack = clientNextSeq,
-                            flags = 0x12, // SYN + ACK
-                            payload = byteArrayOf(0x02, 0x04, 0x05, 0x50), // MSS = 1360
+                            flags = 0x12,
+                            payload = byteArrayOf(0x02, 0x04, 0x05, 0x50),
                             window = 65535
                         )
-                        serverSeq = (serverSeq + 1L) and 0xFFFFFFFFL
+                        serverSeq = (serverIsn + 1L) and 0xFFFFFFFFL
                         serverAcked = serverSeq
                         writePacket(synAck)
-
-                        if (pendingClientData.size() > 0) {
-                            val buffered = pendingClientData.toByteArray()
-                            pendingClientData.reset()
-                            try {
-                                sock.getOutputStream().write(buffered)
-                                sock.getOutputStream().flush()
-                            } catch (_: Exception) {
-                                closeQuietly(sendRst = true)
-                                return@execute
-                            }
-                        }
                     }
+                    ioPool.execute { writeToUpstreamLoop(sock) }
                     readFromUpstreamLoop(sock)
                 } catch (_: Exception) {
                     closeQuietly(sendRst = true)
@@ -230,41 +285,36 @@ class TunEngine(
 
         fun onClientSegment(seq: Long, ack: Long, isAck: Boolean, isFin: Boolean, payload: ByteArray) {
             lastActivityMs = System.currentTimeMillis()
-            var toWriteUpstream: ByteArray? = null
-            var sendAckNow = false
-            var shouldCloseAfterFlush = false
-
             synchronized(lock) {
                 if (closed) return
                 if (isAck && seqGreater(ack, serverAcked) && !seqGreater(ack, serverSeq)) {
                     serverAcked = ack
                 }
 
+                var sendAckNow = false
+
                 if (payload.isNotEmpty()) {
                     if (seq == clientNextSeq) {
-                        val combined = ByteArrayOutputStream()
-                        combined.write(payload)
+                        outboundQueue.offer(payload)
                         clientNextSeq = (clientNextSeq + payload.size) and 0xFFFFFFFFL
 
                         while (outOfOrder.isNotEmpty()) {
                             val firstSeq = outOfOrder.firstKey()
                             if (firstSeq == clientNextSeq) {
                                 val chunk = outOfOrder.remove(firstSeq)!!
-                                combined.write(chunk)
+                                outboundQueue.offer(chunk)
                                 clientNextSeq = (clientNextSeq + chunk.size) and 0xFFFFFFFFL
                             } else {
                                 break
                             }
                         }
-                        toWriteUpstream = combined.toByteArray()
                         sendAckNow = true
                     } else if (seqGreater(seq, clientNextSeq)) {
-                        if (outOfOrder.size < 32) {
+                        if (outOfOrder.size < 48) {
                             outOfOrder[seq] = payload
                         }
                         sendAckNow = true
                     } else {
-                        // Duplicate / retransmission
                         sendAckNow = true
                     }
                 }
@@ -273,7 +323,7 @@ class TunEngine(
                     clientFinReceived = true
                     clientNextSeq = (clientNextSeq + 1L) and 0xFFFFFFFFL
                     sendAckNow = true
-                    shouldCloseAfterFlush = true
+                    outboundQueue.offer(FIN_SENTINEL)
                 }
 
                 if (sendAckNow && established) {
@@ -284,31 +334,25 @@ class TunEngine(
                         )
                     )
                 }
-
-                if (toWriteUpstream != null) {
-                    if (!established) {
-                        pendingClientData.write(toWriteUpstream!!)
-                        toWriteUpstream = null
-                    }
-                }
             }
+        }
 
-            val data = toWriteUpstream
-            val sock = upstreamSocket
-            if (data != null && sock != null) {
-                ioPool.execute {
-                    try {
-                        sock.getOutputStream().write(data)
-                        sock.getOutputStream().flush()
-                        if (shouldCloseAfterFlush) {
-                            try { sock.shutdownOutput() } catch (_: Exception) {}
-                        }
-                    } catch (_: Exception) {
-                        closeQuietly(sendRst = true)
+        private fun writeToUpstreamLoop(sock: Socket) {
+            try {
+                val out = sock.getOutputStream()
+                while (running.get() && !closed) {
+                    val data = outboundQueue.poll(5, TimeUnit.SECONDS) ?: continue
+                    if (data === FIN_SENTINEL) {
+                        try { sock.shutdownOutput() } catch (_: Exception) {}
+                        return
                     }
+                    if (data.isEmpty()) continue
+                    out.write(data)
+                    out.flush()
+                    lastActivityMs = System.currentTimeMillis()
                 }
-            } else if (shouldCloseAfterFlush && sock != null) {
-                try { sock.shutdownOutput() } catch (_: Exception) {}
+            } catch (_: Exception) {
+                closeQuietly(sendRst = true)
             }
         }
 
@@ -317,7 +361,6 @@ class TunEngine(
             try {
                 val inp = sock.getInputStream()
                 while (running.get() && !closed) {
-                    // Simple flow control if client hasn't ACKed > 48KB
                     var waitCount = 0
                     while (!closed && running.get()) {
                         val inFlight = synchronized(lock) { (serverSeq - serverAcked) and 0xFFFFFFFFL }
@@ -328,7 +371,6 @@ class TunEngine(
 
                     val n = inp.read(buf)
                     if (n < 0) {
-                        // Upstream EOF -> send FIN+ACK to client
                         synchronized(lock) {
                             if (!closed) {
                                 val finPkt = buildTcpPacket(
@@ -350,7 +392,7 @@ class TunEngine(
                         if (closed) return
                         val pkt = buildTcpPacket(
                             serverIp, serverPort, clientIp, clientPort,
-                            serverSeq, clientNextSeq, 0x18, chunk // PSH + ACK
+                            serverSeq, clientNextSeq, 0x18, chunk
                         )
                         serverSeq = (serverSeq + n.toLong()) and 0xFFFFFFFFL
                         writePacket(pkt)
@@ -374,6 +416,7 @@ class TunEngine(
                     )
                 }
             }
+            outboundQueue.offer(FIN_SENTINEL)
             tcpSessions.remove(key)
             try { upstreamSocket?.close() } catch (_: Exception) {}
         }
@@ -382,8 +425,6 @@ class TunEngine(
             return ((a - b).toInt()) > 0
         }
     }
-
-    // ==================== UDP & DNS HANDLING ====================
 
     private fun handleUdpPacket(pkt: ByteArray, ihl: Int) {
         if (pkt.size < ihl + 8) return
@@ -408,6 +449,8 @@ class TunEngine(
                 UdpRelaySession(key, srcIp, srcPort).also { it.startAsync() }
             }
             relay.sendDatagram(dstIp, dstPort, payload)
+        } else {
+            writePacket(buildIcmpPortUnreachable(dstIp, srcIp, pkt, ihl))
         }
     }
 
@@ -437,19 +480,22 @@ class TunEngine(
     }
 
     private fun resolveDnsOverHttpsViaProxy(dnsWire: ByteArray): ByteArray? {
-        val dohServers = listOf("1.1.1.1", "8.8.8.8")
-        for (dohHost in dohServers) {
+        val dohEndpoints = listOf(
+            "1.1.1.1" to "1.1.1.1",
+            "8.8.8.8" to "dns.google"
+        )
+        for ((ip, hostHeader) in dohEndpoints) {
             if (!running.get()) return null
             try {
-                val raw = openUpstreamTcpTunnel(profile, dohHost, 443)
+                val raw = openUpstreamTcpTunnel(profile, ip, 443)
                 val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                val ssl = sslFactory.createSocket(raw, dohHost, 443, true) as SSLSocket
+                val ssl = sslFactory.createSocket(raw, hostHeader, 443, true) as SSLSocket
                 ssl.soTimeout = 7000
                 ssl.startHandshake()
                 ssl.use { sock ->
                     val header = buildString {
-                        append("POST /dns-query HTTP/1.0\r\n")
-                        append("Host: ").append(dohHost).append("\r\n")
+                        append("POST /dns-query HTTP/1.1\r\n")
+                        append("Host: ").append(hostHeader).append("\r\n")
                         append("Content-Type: application/dns-message\r\n")
                         append("Accept: application/dns-message\r\n")
                         append("Content-Length: ").append(dnsWire.size).append("\r\n")
@@ -465,7 +511,9 @@ class TunEngine(
                     if (sep > 0 && sep < full.size) {
                         val headStr = String(full, 0, sep, StandardCharsets.UTF_8)
                         if (headStr.lineSequence().firstOrNull()?.contains(" 200") == true) {
-                            return full.copyOfRange(sep, full.size)
+                            val rawBody = full.copyOfRange(sep, full.size)
+                            val isChunked = headStr.lowercase().contains("transfer-encoding: chunked")
+                            return if (isChunked) decodeChunked(rawBody) else rawBody
                         }
                     }
                 }
@@ -473,6 +521,24 @@ class TunEngine(
             }
         }
         return null
+    }
+
+    private fun decodeChunked(raw: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        var pos = 0
+        while (pos < raw.size) {
+            var lineEnd = pos
+            while (lineEnd + 1 < raw.size && !(raw[lineEnd] == 13.toByte() && raw[lineEnd + 1] == 10.toByte())) {
+                lineEnd++
+            }
+            val sizeStr = String(raw, pos, lineEnd - pos, StandardCharsets.US_ASCII).substringBefore(';').trim()
+            val chunkSize = sizeStr.toIntOrNull(16) ?: break
+            pos = lineEnd + 2
+            if (chunkSize <= 0 || pos + chunkSize > raw.size) break
+            out.write(raw, pos, chunkSize)
+            pos += chunkSize + 2
+        }
+        return out.toByteArray()
     }
 
     private inner class UdpRelaySession(
@@ -492,13 +558,13 @@ class TunEngine(
             ioPool.execute {
                 try {
                     val tcp = Socket()
+                    protectSocket(tcp)
                     tcp.connect(InetSocketAddress(profile.host, profile.port), 8000)
                     tcp.soTimeout = 10000
                     performSocks5AuthOnly(tcp, profile)
 
                     val out = tcp.getOutputStream()
                     val inp = DataInputStream(BufferedInputStream(tcp.getInputStream()))
-                    // CMD = 0x03 (UDP ASSOCIATE)
                     out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                     out.flush()
 
@@ -536,6 +602,7 @@ class TunEngine(
                     ctrlSocket = tcp
 
                     val ds = DatagramSocket()
+                    protectDatagram(ds)
                     ds.soTimeout = 30000
                     udpSocket = ds
                     ready = true
@@ -616,12 +683,11 @@ class TunEngine(
         dnsCache.entries.removeIf { it.value.expiresAtMs <= now }
     }
 
-    // ==================== UPSTREAM PROXY DIALER ====================
-
     private fun openUpstreamTcpTunnel(profile: ProxyProfile, targetHost: String, targetPort: Int): Socket {
         val socket = Socket()
         socket.tcpNoDelay = true
-        socket.connect(InetSocketAddress(profile.host, profile.port), 8000)
+        protectSocket(socket)
+        socket.connect(InetSocketAddress(profile.host, profile.port), 10000)
         socket.soTimeout = 30000
         try {
             when (profile.protocol) {
@@ -734,7 +800,27 @@ class TunEngine(
         }
     }
 
-    // ==================== PACKET BUILDERS & CHECKSUMS ====================
+    private fun buildIcmpPortUnreachable(srcIp: Int, dstIp: Int, origPkt: ByteArray, origIhl: Int): ByteArray {
+        val copyLen = (origIhl + 8).coerceAtMost(origPkt.size)
+        val icmpLen = 8 + copyLen
+        val totalLen = 20 + icmpLen
+        val pkt = ByteArray(totalLen)
+
+        pkt[0] = 0x45
+        writeU16(pkt, 2, totalLen)
+        writeU16(pkt, 4, ipIdGen.getAndIncrement() and 0xFFFF)
+        pkt[8] = 64
+        pkt[9] = 1
+        writeIp(pkt, 12, srcIp)
+        writeIp(pkt, 16, dstIp)
+        writeU16(pkt, 10, ipv4Checksum(pkt, 0, 20))
+
+        pkt[20] = 3
+        pkt[21] = 3
+        System.arraycopy(origPkt, 0, pkt, 28, copyLen)
+        writeU16(pkt, 22, ipv4Checksum(pkt, 20, icmpLen))
+        return pkt
+    }
 
     private fun buildTcpPacket(
         srcIp: Int,
@@ -753,18 +839,16 @@ class TunEngine(
         val totalLen = 20 + tcpHeaderLen + dataPayload.size
         val pkt = ByteArray(totalLen)
 
-        // IPv4 header
         pkt[0] = 0x45
         writeU16(pkt, 2, totalLen)
         writeU16(pkt, 4, ipIdGen.getAndIncrement() and 0xFFFF)
-        writeU16(pkt, 6, 0x4000) // DF
-        pkt[8] = 64 // TTL
-        pkt[9] = 6  // TCP
+        writeU16(pkt, 6, 0x4000)
+        pkt[8] = 64
+        pkt[9] = 6
         writeIp(pkt, 12, srcIp)
         writeIp(pkt, 16, dstIp)
         writeU16(pkt, 10, ipv4Checksum(pkt, 0, 20))
 
-        // TCP header
         writeU16(pkt, 20, srcPort)
         writeU16(pkt, 22, dstPort)
         writeU32(pkt, 24, seq)
@@ -798,7 +882,7 @@ class TunEngine(
         writeU16(pkt, 2, totalLen)
         writeU16(pkt, 4, ipIdGen.getAndIncrement() and 0xFFFF)
         pkt[8] = 64
-        pkt[9] = 17 // UDP
+        pkt[9] = 17
         writeIp(pkt, 12, srcIp)
         writeIp(pkt, 16, dstIp)
         writeU16(pkt, 10, ipv4Checksum(pkt, 0, 20))
@@ -815,9 +899,13 @@ class TunEngine(
     private fun ipv4Checksum(buf: ByteArray, offset: Int, len: Int): Int {
         var sum = 0L
         var i = offset
-        while (i < offset + len) {
+        val end = offset + len
+        while (i + 1 < end) {
             sum += ((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF)
             i += 2
+        }
+        if (i < end) {
+            sum += (buf[i].toInt() and 0xFF) shl 8
         }
         while ((sum ushr 16) != 0L) {
             sum = (sum and 0xFFFFL) + (sum ushr 16)
@@ -834,6 +922,29 @@ class TunEngine(
         sum += (proto and 0xFF)
         sum += (len and 0xFFFF)
 
+        var i = offset
+        val end = offset + len
+        while (i + 1 < end) {
+            sum += ((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        if (i < end) {
+            sum += (buf[i].toInt() and 0xFF) shl 8
+        }
+        while ((sum ushr 16) != 0L) {
+            sum = (sum and 0xFFFFL) + (sum ushr 16)
+        }
+        return (sum.inv() and 0xFFFFL).toInt()
+    }
+
+    private fun ipv6TcpChecksum(srcAddr: ByteArray, dstAddr: ByteArray, buf: ByteArray, offset: Int, len: Int): Int {
+        var sum = 0L
+        for (i in 0 until 16 step 2) {
+            sum += ((srcAddr[i].toInt() and 0xFF) shl 8) or (srcAddr[i + 1].toInt() and 0xFF)
+            sum += ((dstAddr[i].toInt() and 0xFF) shl 8) or (dstAddr[i + 1].toInt() and 0xFF)
+        }
+        sum += len.toLong()
+        sum += 6L
         var i = offset
         val end = offset + len
         while (i + 1 < end) {
@@ -906,5 +1017,9 @@ class TunEngine(
             }
         }
         return -1
+    }
+
+    companion object {
+        private val FIN_SENTINEL = ByteArray(0)
     }
 }
