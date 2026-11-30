@@ -11,12 +11,8 @@ android {
         applicationId = "com.proximusgate"
         minSdk = 30
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-        }
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     signingConfigs {
@@ -62,12 +58,6 @@ android {
 
     buildFeatures {
         viewBinding = true
-    }
-
-    packaging {
-        jniLibs {
-            useLegacyPackaging = true
-        }
     }
 }
 
