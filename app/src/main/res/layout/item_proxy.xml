@@ -2,22 +2,21 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginBottom="8dp"
-    android:gravity="center_vertical"
-    android:orientation="horizontal">
+    android:layout_marginBottom="10dp"
+    android:background="@drawable/bg_panel"
+    android:orientation="vertical"
+    android:padding="10dp">
 
-    <!-- Selectable main info card (D-Pad focusable) -->
+    <!-- Selectable main info card (D-Pad & Touch focusable) -->
     <LinearLayout
         android:id="@+id/layoutSelectArea"
-        android:layout_width="0dp"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginEnd="6dp"
-        android:layout_weight="1"
         android:background="@drawable/bg_card_selector"
         android:clickable="true"
         android:focusable="true"
         android:orientation="vertical"
-        android:paddingHorizontal="14dp"
+        android:paddingHorizontal="12dp"
         android:paddingVertical="10dp">
 
         <LinearLayout
@@ -90,45 +89,53 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Action buttons (each D-Pad focusable) -->
-    <androidx.appcompat.widget.AppCompatButton
-        android:id="@+id/btnItemTest"
-        android:layout_width="wrap_content"
-        android:layout_height="44dp"
-        android:layout_marginEnd="4dp"
-        android:background="@drawable/bg_button_secondary"
-        android:focusable="true"
-        android:minWidth="0dp"
-        android:paddingHorizontal="10dp"
-        android:text="@string/btn_test"
-        android:textAllCaps="false"
-        android:textColor="@color/accent_cyan"
-        android:textSize="12sp" />
+    <!-- Action buttons row -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
 
-    <androidx.appcompat.widget.AppCompatButton
-        android:id="@+id/btnItemEdit"
-        android:layout_width="wrap_content"
-        android:layout_height="44dp"
-        android:layout_marginEnd="4dp"
-        android:background="@drawable/bg_button_secondary"
-        android:focusable="true"
-        android:minWidth="0dp"
-        android:paddingHorizontal="10dp"
-        android:text="@string/btn_edit"
-        android:textAllCaps="false"
-        android:textColor="@color/text_primary"
-        android:textSize="12sp" />
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnItemTest"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_button_secondary"
+            android:focusable="true"
+            android:minWidth="0dp"
+            android:text="@string/btn_test"
+            android:textAllCaps="false"
+            android:textColor="@color/accent_cyan"
+            android:textSize="13sp"
+            android:textStyle="bold" />
 
-    <androidx.appcompat.widget.AppCompatButton
-        android:id="@+id/btnItemDelete"
-        android:layout_width="wrap_content"
-        android:layout_height="44dp"
-        android:background="@drawable/bg_button_secondary"
-        android:focusable="true"
-        android:minWidth="0dp"
-        android:paddingHorizontal="10dp"
-        android:text="@string/btn_delete"
-        android:textAllCaps="false"
-        android:textColor="@color/accent_red"
-        android:textSize="12sp" />
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnItemEdit"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_button_secondary"
+            android:focusable="true"
+            android:minWidth="0dp"
+            android:text="@string/btn_edit"
+            android:textAllCaps="false"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp" />
+
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnItemDelete"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_button_secondary"
+            android:focusable="true"
+            android:minWidth="0dp"
+            android:text="@string/btn_delete"
+            android:textAllCaps="false"
+            android:textColor="@color/accent_red"
+            android:textSize="13sp" />
+    </LinearLayout>
 </LinearLayout>
