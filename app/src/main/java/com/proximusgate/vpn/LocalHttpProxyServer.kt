@@ -3,7 +3,6 @@ package com.proximusgate.vpn
 import android.util.Base64
 import com.proximusgate.data.ProxyProfile
 import com.proximusgate.data.ProxyProtocol
-import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.InputStream
@@ -14,6 +13,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -24,19 +24,21 @@ class LocalHttpProxyServer(
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
-    private val executor = Executors.newCachedThreadPool()
+    private var executor: ExecutorService? = null
 
     fun start(): Int {
         stop()
         val ss = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
+        val pool = Executors.newCachedThreadPool()
         serverSocket = ss
+        executor = pool
         running.set(true)
-        executor.execute {
+        pool.execute {
             while (running.get()) {
                 try {
                     val client = ss.accept()
                     client.tcpNoDelay = true
-                    executor.execute { handleClient(client) }
+                    pool.execute { handleClient(client) }
                 } catch (_: Exception) {
                     if (!running.get()) break
                 }
@@ -49,13 +51,14 @@ class LocalHttpProxyServer(
         running.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
-        executor.shutdownNow()
+        try { executor?.shutdownNow() } catch (_: Exception) {}
+        executor = null
     }
 
     private fun handleClient(client: Socket) {
         try {
             client.soTimeout = 30_000
-            val clientIn = BufferedInputStream(client.getInputStream())
+            val clientIn = client.getInputStream()
             val clientOut = client.getOutputStream()
 
             val headerBytes = readHttpHeaders(clientIn) ?: return
@@ -81,7 +84,7 @@ class LocalHttpProxyServer(
                     up.soTimeout = 0
                     clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
                     clientOut.flush()
-                    relayBidirectional(clientIn, clientOut, up.getInputStream(), up.getOutputStream())
+                    relayBidirectional(client, up)
                 }
             } else {
                 val uri = try { URI(target) } catch (_: Exception) { null }
@@ -121,7 +124,7 @@ class LocalHttpProxyServer(
                         val upOut = up.getOutputStream()
                         upOut.write(rebuilt.toByteArray(StandardCharsets.ISO_8859_1))
                         upOut.flush()
-                        relayBidirectional(clientIn, clientOut, up.getInputStream(), upOut)
+                        relayBidirectional(client, up)
                     }
                 } else {
                     val upstream = openTargetSocket(rawHost, port) ?: run {
@@ -159,7 +162,7 @@ class LocalHttpProxyServer(
                         val upOut = up.getOutputStream()
                         upOut.write(rebuilt.toByteArray(StandardCharsets.ISO_8859_1))
                         upOut.flush()
-                        relayBidirectional(clientIn, clientOut, up.getInputStream(), upOut)
+                        relayBidirectional(client, up)
                     }
                 }
             }
@@ -195,7 +198,7 @@ class LocalHttpProxyServer(
             when (profile.protocol) {
                 ProxyProtocol.SOCKS5 -> {
                     val out = sock.getOutputStream()
-                    val inp = DataInputStream(BufferedInputStream(sock.getInputStream()))
+                    val inp = DataInputStream(sock.getInputStream())
                     val hasAuth = profile.username.isNotBlank()
                     if (hasAuth) {
                         out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
@@ -268,26 +271,22 @@ class LocalHttpProxyServer(
         }
     }
 
-    private fun relayBidirectional(
-        cIn: InputStream,
-        cOut: OutputStream,
-        uIn: InputStream,
-        uOut: OutputStream
-    ) {
-        val f = executor.submit {
+    private fun relayBidirectional(client: Socket, upstream: Socket) {
+        val pool = executor ?: return
+        val upTask = pool.submit {
             try {
-                copyStream(cIn, uOut)
+                copyStream(client.getInputStream(), upstream.getOutputStream())
             } catch (_: Exception) {
             } finally {
-                try { uOut.close() } catch (_: Exception) {}
+                try { upstream.shutdownOutput() } catch (_: Exception) {}
             }
         }
         try {
-            copyStream(uIn, cOut)
+            copyStream(upstream.getInputStream(), client.getOutputStream())
         } catch (_: Exception) {
         } finally {
-            try { cOut.close() } catch (_: Exception) {}
-            f.cancel(true)
+            try { client.shutdownOutput() } catch (_: Exception) {}
+            try { upTask.get() } catch (_: Exception) {}
         }
     }
 
