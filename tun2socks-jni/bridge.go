@@ -19,7 +19,6 @@ import (
 	"time"
 )
 
-// bufferedConn ensures bytes pre-read by bufio.Reader are not lost after HTTP CONNECT handshake.
 type bufferedConn struct {
 	net.Conn
 	r *bufio.Reader
@@ -29,9 +28,6 @@ func (bc *bufferedConn) Read(p []byte) (int, error) {
 	return bc.r.Read(p)
 }
 
-// LocalBridge is an in-process SOCKS5 server listening on 127.0.0.1:0.
-// It forwards TCP CONNECT through an upstream HTTP, HTTPS, or SOCKS5 proxy,
-// and resolves UDP/53 DNS queries over HTTPS (DoH) tunneled through the same upstream proxy.
 type LocalBridge struct {
 	upstream  *url.URL
 	listener  net.Listener
@@ -99,7 +95,6 @@ func (b *LocalBridge) handleClient(conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
-	// 1. SOCKS5 method negotiation
 	header := make([]byte, 2)
 	if _, err := io.ReadFull(conn, header); err != nil {
 		return
@@ -115,7 +110,6 @@ func (b *LocalBridge) handleClient(conn net.Conn) {
 		return
 	}
 
-	// 2. SOCKS5 request
 	req := make([]byte, 4)
 	if _, err := io.ReadFull(conn, req); err != nil {
 		return
@@ -131,11 +125,10 @@ func (b *LocalBridge) handleClient(conn net.Conn) {
 		return
 	}
 
-	// Clear handshake deadline for active session
 	_ = conn.SetDeadline(time.Time{})
 
 	switch cmd {
-	case 0x01: // CONNECT
+	case 0x01:
 		target := net.JoinHostPort(host, strconv.Itoa(port))
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		upConn, dialErr := b.dialViaUpstream(ctx, "tcp", target)
@@ -168,7 +161,7 @@ func (b *LocalBridge) handleClient(conn net.Conn) {
 		}()
 		wg.Wait()
 
-	case 0x03: // UDP ASSOCIATE (handles DNS port 53 over DoH through upstream proxy)
+	case 0x03:
 		b.handleUdpAssociate(conn)
 
 	default:
@@ -213,7 +206,6 @@ func (b *LocalBridge) handleUdpAssociate(tcpCtrl net.Conn) {
 		}
 	}()
 
-	// Hold UDP association open until TCP control socket closes
 	tmp := make([]byte, 16)
 	for {
 		if _, err := tcpCtrl.Read(tmp); err != nil {
@@ -225,9 +217,8 @@ func (b *LocalBridge) handleUdpAssociate(tcpCtrl net.Conn) {
 }
 
 func (b *LocalBridge) handleUdpDatagram(udpConn *net.UDPConn, clientAddr *net.UDPAddr, pkt []byte) {
-	// SOCKS5 UDP header: RSV(2) FRAG(1) ATYP(1) DST.ADDR DST.PORT DATA
 	if pkt[2] != 0x00 {
-		return // fragmented UDP not supported
+		return
 	}
 	atyp := pkt[3]
 	headerLen := 4
@@ -324,19 +315,14 @@ func (b *LocalBridge) dialViaHttpConnect(ctx context.Context, targetAddr string,
 	}
 
 	var reqBuf bytes.Buffer
-	fmt.Fprintf(&reqBuf, "CONNECT %s HTTP/1.1
-Host: %s
-Proxy-Connection: Keep-Alive
-", targetAddr, targetAddr)
+	fmt.Fprintf(&reqBuf, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n", targetAddr, targetAddr)
 	if b.upstream.User != nil {
 		user := b.upstream.User.Username()
 		pass, _ := b.upstream.User.Password()
 		cred := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
-		fmt.Fprintf(&reqBuf, "Proxy-Authorization: Basic %s
-", cred)
+		fmt.Fprintf(&reqBuf, "Proxy-Authorization: Basic %s\r\n", cred)
 	}
-	reqBuf.WriteString("
-")
+	reqBuf.WriteString("\r\n")
 
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	if _, err := conn.Write(reqBuf.Bytes()); err != nil {
@@ -345,8 +331,7 @@ Proxy-Connection: Keep-Alive
 	}
 
 	br := bufio.NewReader(conn)
-	statusLine, err := br.ReadString('
-')
+	statusLine, err := br.ReadString('\n')
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -355,17 +340,13 @@ Proxy-Connection: Keep-Alive
 		_ = conn.Close()
 		return nil, fmt.Errorf("proxy CONNECT failed: %s", strings.TrimSpace(statusLine))
 	}
-	// Drain remaining response headers
 	for {
-		line, err := br.ReadString('
-')
+		line, err := br.ReadString('\n')
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
-		if line == "
-" || line == "
-" {
+		if line == "\r\n" || line == "\n" {
 			break
 		}
 	}
@@ -405,7 +386,6 @@ func (b *LocalBridge) dialViaSocks5(ctx context.Context, targetAddr string) (net
 
 	switch methodResp[1] {
 	case 0x00:
-		// No auth required
 	case 0x02:
 		if !hasAuth {
 			_ = conn.Close()
