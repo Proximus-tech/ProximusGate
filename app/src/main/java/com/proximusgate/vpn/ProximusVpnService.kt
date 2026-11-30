@@ -6,6 +6,8 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.IpPrefix
+import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -25,6 +27,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.net.InetAddress
 
 class ProximusVpnService : VpnService() {
 
@@ -33,6 +36,7 @@ class ProximusVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tunEngine: TunEngine? = null
+    private var localHttpProxy: LocalHttpProxyServer? = null
     private var watchdogJob: Job? = null
     private var geoIpJob: Job? = null
     private var currentProxy: ProxyProfile? = null
@@ -97,20 +101,54 @@ class ProximusVpnService : VpnService() {
             tearDownTunnelOnly()
 
             val settings = repository.getSettings()
+
+            val httpBridge = LocalHttpProxyServer(
+                profile = profile,
+                lanBypass = settings.lanBypass,
+                protectSocket = { sock -> protect(sock) }
+            )
+            val localHttpPort = httpBridge.start()
+            localHttpProxy = httpBridge
+
             val builder = Builder()
                 .setSession("ProximusGate: ${profile.displayName()}")
                 .setMtu(TUN_MTU)
+                .setBlocking(true)
                 .addAddress("10.233.233.1", 30)
+                .addAddress("fd00:233:233::1", 126)
                 .addDnsServer("1.1.1.1")
                 .addDnsServer("8.8.8.8")
                 .setMetered(false)
 
+            val bypassList = if (settings.lanBypass) {
+                listOf("localhost", "127.0.0.1", "192.168.*", "10.*", "172.16.*", "*.local")
+            } else {
+                listOf("localhost", "127.0.0.1")
+            }
+            builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", localHttpPort, bypassList))
+
             if (settings.lanBypass) {
-                RouteUtils.PUBLIC_IPV4_ROUTES.forEach { (addr, prefix) ->
-                    builder.addRoute(addr, prefix)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    builder.addRoute("0.0.0.0", 0)
+                    builder.addRoute("::", 0)
+                    try {
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName("10.0.0.0"), 8))
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName("172.16.0.0"), 12))
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName("192.168.0.0"), 16))
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName("169.254.0.0"), 16))
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName("224.0.0.0"), 4))
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName("fc00::"), 7))
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10))
+                    } catch (_: Exception) {}
+                } else {
+                    RouteUtils.PUBLIC_IPV4_ROUTES.forEach { (addr, prefix) ->
+                        builder.addRoute(addr, prefix)
+                    }
+                    builder.addRoute("2000::", 3)
                 }
             } else {
                 builder.addRoute("0.0.0.0", 0)
+                builder.addRoute("::", 0)
             }
 
             applySplitTunneling(builder, settings.splitTunnelMode, settings.splitTunnelPackages)
@@ -124,6 +162,7 @@ class ProximusVpnService : VpnService() {
                         statusMessage = "Ошибка VPN-интерфейса: ${e.message}"
                     )
                 }
+                tearDownTunnelOnly()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return
@@ -136,6 +175,7 @@ class ProximusVpnService : VpnService() {
                         statusMessage = "Не выдано системное разрешение VPN"
                     )
                 }
+                tearDownTunnelOnly()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return
@@ -144,7 +184,12 @@ class ProximusVpnService : VpnService() {
             vpnInterface = pfd
             currentProxy = profile
 
-            val engine = TunEngine(pfd, profile)
+            val engine = TunEngine(
+                pfd = pfd,
+                profile = profile,
+                protectSocket = { sock -> protect(sock) },
+                protectDatagram = { ds -> protect(ds) }
+            )
             engine.start()
             tunEngine = engine
 
@@ -323,6 +368,10 @@ class ProximusVpnService : VpnService() {
             tunEngine?.stop()
         } catch (_: Throwable) {}
         tunEngine = null
+        try {
+            localHttpProxy?.stop()
+        } catch (_: Throwable) {}
+        localHttpProxy = null
         try {
             vpnInterface?.close()
         } catch (_: Exception) {}
