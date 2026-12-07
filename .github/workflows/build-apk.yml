@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build Signed Android TV & Mobile APK
@@ -55,3 +58,13 @@ jobs:
           name: ProximusGate-APK
           path: app/build/outputs/apk/release/ProximusGate-v1.1.0.apk
           retention-days: 30
+
+      - name: 7. Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.0
+          name: ProximusGate v1.1.0 (Android TV & Mobile)
+          body: |
+            Установочный APK-файл **ProximusGate v1.1.0** для Android TV, телевизионных приставок и смартфонов (Android 11+).
+            Нажмите на файл **`ProximusGate-v1.1.0.apk`** в разделе **Assets** ниже, чтобы скачать и установить приложение.
+          files: app/build/outputs/apk/release/ProximusGate-v1.1.0.apk
