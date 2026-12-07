@@ -2,6 +2,8 @@
 
 **ProximusGate** — лёгкий и удобный прокси-клиент для **Android TV**, ТВ-приставок и смартфонов (**Android 11 и выше**). Приложение направляет трафик устройства через ваш **SOCKS5** или **HTTP / HTTPS** прокси-сервер без Root-прав.
 
+> Нужна версия для компьютера или USB-флешки? Перейдите в репозиторий **[ProximusGate Desktop для Windows (64-bit, 32-bit и Portable)](https://github.com/Proximus-tech/ProximusGate-Desktop)**.
+
 ---
 
 ## Скачать приложение
